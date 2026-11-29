@@ -176,6 +176,93 @@ function Build-RemotePushPayload {
     return [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($shScript))
 }
 
+function Test-SshKeyLogin {
+    param(
+        [string]$SshDest,
+        [int]$Port,
+        [string]$PrivPath,
+        [bool]$HasPriv,
+        [int]$TimeoutMs = 12000
+    )
+
+    $argList = New-Object System.Collections.Generic.List[string]
+    $argList.Add("-T")
+    $argList.Add("-n")
+    $argList.Add("-p")
+    $argList.Add("$Port")
+    $argList.Add("-o")
+    $argList.Add("BatchMode=yes")
+    $argList.Add("-o")
+    $argList.Add("PreferredAuthentications=publickey")
+    $argList.Add("-o")
+    $argList.Add("PubkeyAuthentication=yes")
+    $argList.Add("-o")
+    $argList.Add("PasswordAuthentication=no")
+    $argList.Add("-o")
+    $argList.Add("KbdInteractiveAuthentication=no")
+    $argList.Add("-o")
+    $argList.Add("GSSAPIAuthentication=no")
+    $argList.Add("-o")
+    $argList.Add("ConnectTimeout=6")
+    $argList.Add("-o")
+    $argList.Add("ServerAliveInterval=4")
+    $argList.Add("-o")
+    $argList.Add("ServerAliveCountMax=2")
+    if ($HasPriv) {
+        $argList.Add("-o")
+        $argList.Add("IdentitiesOnly=yes")
+        $argList.Add("-i")
+        $argList.Add(('"{0}"' -f $PrivPath))
+    }
+    $argList.Add($SshDest)
+    $argList.Add('"echo NOOKEY_KEY_OK"')
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "ssh"
+    $psi.Arguments = ($argList -join " ")
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+
+    $proc = $null
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        # 立即关闭标准输入，彻底杜绝 ssh 在 Windows 下阻塞等待输入
+        $proc.StandardInput.Close()
+
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+
+        $exited = $proc.WaitForExit($TimeoutMs)
+        if (-not $exited) {
+            try { $proc.Kill() } catch {}
+            return [PSCustomObject]@{
+                Success  = $false
+                TimedOut = $true
+                ExitCode = -1
+                StdOut   = ""
+                StdErr   = "验证连接超过 $([int]($TimeoutMs / 1000)) 秒未响应（已自动中止）"
+            }
+        }
+
+        $proc.WaitForExit()
+        $stdOut = if ($outTask.Wait(1000)) { $outTask.Result } else { "" }
+        $stdErr = if ($errTask.Wait(1000)) { $errTask.Result } else { "" }
+
+        return [PSCustomObject]@{
+            Success  = ($proc.ExitCode -eq 0 -and $stdOut -match "NOOKEY_KEY_OK")
+            TimedOut = $false
+            ExitCode = $proc.ExitCode
+            StdOut   = $stdOut.Trim()
+            StdErr   = $stdErr.Trim()
+        }
+    } finally {
+        if ($proc) { $proc.Dispose() }
+    }
+}
+
 function Invoke-NookeyPush {
     param(
         [Parameter(Position = 0)]
@@ -251,7 +338,7 @@ function Invoke-NookeyPush {
 
     # 3. 通过纯 Base64 指令推送，零引号转义问题且完全不占用密码输入 TTY
     $b64Payload = Build-RemotePushPayload -PubLine $pubLine -KeyBlob $keyBlob
-    $pushOut = & ssh -p $parsed.Port $sshDest "printf %s $b64Payload | base64 -d | sh"
+    $pushOut = & ssh -p $parsed.Port -o GSSAPIAuthentication=no $sshDest "printf %s $b64Payload | base64 -d | sh"
     if ($LASTEXITCODE -ne 0) {
         Write-NkErr "SSH 连接或写入公钥失败（退出码: $LASTEXITCODE）。请检查 IP、端口、用户名及密码。"
         return
@@ -263,24 +350,26 @@ function Invoke-NookeyPush {
         Write-NkOk "公钥已成功推送到小鸡 ~/.ssh/authorized_keys 并校准权限（700/600）！"
     }
 
-    # 4. 自动验证免密密钥登录是否生效
-    Write-NkInfo "正在自动验证密钥免密登录..."
-    $verifyArgs = @("-p", "$($parsed.Port)", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no", "-o", "ConnectTimeout=8")
-    if ($hasPriv) {
-        $verifyArgs += @("-i", $privPath)
-    }
-    $verifyArgs += @($sshDest, "echo NOOKEY_KEY_OK")
+    # 4. 自动验证免密密钥登录是否生效（关闭 GSSAPI + 仅试本密钥 + 12 秒硬超时，绝不卡死）
+    Write-NkInfo "正在自动验证密钥免密登录（最长等待 12 秒）..."
+    $verifyRes = Test-SshKeyLogin -SshDest $sshDest -Port $parsed.Port -PrivPath $privPath -HasPriv $hasPriv -TimeoutMs 12000
 
-    $verifyOut = & ssh @verifyArgs 2>$null
-    if ($LASTEXITCODE -eq 0 -and ($verifyOut -match "NOOKEY_KEY_OK")) {
+    if ($verifyRes.Success) {
         Write-NkOk "验证通过！以后直接执行以下命令即可免密登录小鸡："
         if ($parsed.Port -eq 22) {
             Write-Host ("  ssh {0}" -f $sshDest) -ForegroundColor Green
         } else {
             Write-Host ("  ssh -p {0} {1}" -f $parsed.Port, $sshDest) -ForegroundColor Green
         }
+    } elseif ($verifyRes.TimedOut) {
+        Write-NkWarn $verifyRes.StdErr
+        Write-NkInfo "公钥已写入小鸡，可能是小鸡防火墙限速或网络波动导致第二次连接变慢，可稍后手动测试登录。"
     } else {
-        Write-NkWarn "公钥已写入，但免密测试暂未通过（常见原因：小鸡当前关闭了密钥登录 PubkeyAuthentication，或私钥设置了口令）。"
+        Write-NkWarn "公钥已写入，但免密测试暂未通过（常见原因：小鸡当前关闭了密钥登录 PubkeyAuthentication，或本地私钥设置了口令）。"
+        if (-not [string]::IsNullOrWhiteSpace($verifyRes.StdErr)) {
+            $firstErrLine = ($verifyRes.StdErr -split "`r?`n" | Where-Object { $_.Trim() -ne "" } | Select-Object -First 1)
+            Write-NkInfo "SSH 返回详情：$firstErrLine"
+        }
         Write-NkInfo "可在小鸡中运行 nookey，先选 [3] 开启密钥登录再测试。"
     }
 
@@ -288,7 +377,7 @@ function Invoke-NookeyPush {
     Write-Host ""
     $openMenu = Read-Host "是否立即连上小鸡并打开 nookey 菜单（未安装会自动安装）？[Y/n]"
     if ([string]::IsNullOrWhiteSpace($openMenu) -or $openMenu.Trim().ToUpper() -in @("Y", "YES")) {
-        $menuArgs = @("-t", "-p", "$($parsed.Port)")
+        $menuArgs = @("-t", "-p", "$($parsed.Port)", "-o", "GSSAPIAuthentication=no")
         if ($hasPriv) {
             $menuArgs += @("-i", $privPath)
         }
