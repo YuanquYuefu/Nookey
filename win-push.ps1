@@ -1,0 +1,251 @@
+﻿# ==============================================================================
+# Nookey Windows 一键推送本地公钥工具 (win-push.ps1)
+# Repository: https://github.com/YuanquYuefu/Nookey
+# 用法（在 Windows PowerShell 中直接运行，无需手动找文件/复制粘贴）：
+#   irm https://raw.githubusercontent.com/YuanquYuefu/Nookey/main/win-push.ps1 | iex
+# ==============================================================================
+
+function Write-NkInfo { param([string]$Msg) Write-Host "[信息] " -ForegroundColor Cyan -NoNewline; Write-Host $Msg }
+function Write-NkOk   { param([string]$Msg) Write-Host "[成功] " -ForegroundColor Green -NoNewline; Write-Host $Msg }
+function Write-NkWarn { param([string]$Msg) Write-Host "[警告] " -ForegroundColor Yellow -NoNewline; Write-Host $Msg }
+function Write-NkErr  { param([string]$Msg) Write-Host "[错误] " -ForegroundColor Red -NoNewline; Write-Host $Msg }
+
+function Parse-SshTarget {
+    param([string]$InputTarget)
+
+    $t = $InputTarget.Trim()
+    $user = "root"
+    $hostAddr = ""
+    $port = 22
+
+    if ($t -match '^([^@\s]+)@(.+)$') {
+        $user = $Matches[1]
+        $t = $Matches[2]
+    }
+
+    # 支持 [IPv6]:port、裸 IPv6、IPv4/域名:port、纯 IPv4/域名
+    if ($t -match '^\[([^\]]+)\]:(\d+)$') {
+        $hostAddr = $Matches[1]
+        $port = [int]$Matches[2]
+    } elseif ($t -match '^\[([^\]]+)\]$') {
+        $hostAddr = $Matches[1]
+    } elseif ($t -match '^([^:]+):(\d+)$') {
+        $hostAddr = $Matches[1]
+        $port = [int]$Matches[2]
+    } else {
+        $hostAddr = $t
+    }
+
+    return [PSCustomObject]@{
+        User = $user
+        Host = $hostAddr
+        Port = $port
+    }
+}
+
+function Select-LocalPubKey {
+    $sshDir = Join-Path $env:USERPROFILE ".ssh"
+    if (-not (Test-Path $sshDir)) {
+        New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+    }
+
+    # 按优先级搜集本地所有 .pub 公钥
+    $preferred = @("id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub")
+    $found = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+
+    foreach ($name in $preferred) {
+        $p = Join-Path $sshDir $name
+        if (Test-Path $p) {
+            $found.Add((Get-Item $p))
+        }
+    }
+
+    Get-ChildItem -Path $sshDir -Filter "*.pub" -File -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($preferred -notcontains $_.Name) {
+            $found.Add($_)
+        }
+    }
+
+    if ($found.Count -eq 0) {
+        Write-NkWarn "未在 $sshDir 中找到任何本地 SSH 公钥（*.pub）。"
+        $ans = Read-Host "是否立即在本地自动生成一把新的 Ed25519 密钥对？[Y/n]"
+        if ($ans -and $ans.Trim().ToUpper() -notin @("Y", "YES")) {
+            Write-NkInfo "已取消操作。"
+            return $null
+        }
+        $keyPath = Join-Path $sshDir "id_ed25519"
+        Write-NkInfo "正在本地生成 Ed25519 密钥对（私钥仅保存在你的电脑上）..."
+        # 兼容 Windows PowerShell 5.1 与 PowerShell 7+ 的空口令传参差异
+        $emptyPass = if ($PSVersionTable.PSVersion.Major -ge 7) { "" } else { '""' }
+        & ssh-keygen -t ed25519 -f $keyPath -N $emptyPass
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$keyPath.pub")) {
+            Write-NkErr "生成本地密钥对失败。"
+            return $null
+        }
+        Write-NkOk "已生成密钥对：$keyPath（私钥）与 $keyPath.pub（公钥）"
+        return (Get-Item "$keyPath.pub")
+    }
+
+    if ($found.Count -eq 1) {
+        Write-NkOk "已自动找到本地公钥：$($found[0].FullName)"
+        return $found[0]
+    }
+
+    Write-NkInfo "在 $sshDir 中找到多把本地公钥，请选择要推送的一把："
+    for ($i = 0; $i -lt $found.Count; $i++) {
+        $preview = (Get-Content -Path $found[$i].FullName -TotalCount 1 -ErrorAction SilentlyContinue)
+        if ($preview -and $preview.Length -gt 65) {
+            $preview = $preview.Substring(0, 62) + "..."
+        }
+        Write-Host ("  [{0}] {1}  ({2})" -f ($i + 1), $found[$i].Name, $preview) -ForegroundColor Cyan
+    }
+
+    $sel = Read-Host "请输入编号 [默认 1]"
+    if ([string]::IsNullOrWhiteSpace($sel)) {
+        return $found[0]
+    }
+    $idx = 0
+    if ([int]::TryParse($sel.Trim(), [ref]$idx) -and $idx -ge 1 -and $idx -le $found.Count) {
+        return $found[$idx - 1]
+    }
+
+    Write-NkErr "无效的编号。"
+    return $null
+}
+
+function Build-RemotePushPayload {
+    param(
+        [string]$PubLine,
+        [string]$KeyBlob
+    )
+
+    $b64Key = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($PubLine))
+    $b64Blob = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($KeyBlob))
+
+    $shLines = @(
+        'umask 077',
+        'mkdir -p "$HOME/.ssh" && touch "$HOME/.ssh/authorized_keys" && chmod 700 "$HOME/.ssh" && chmod 600 "$HOME/.ssh/authorized_keys"',
+        "K=`$(printf '%s' '$b64Key' | base64 -d | tr -d '\r')",
+        "B=`$(printf '%s' '$b64Blob' | base64 -d | tr -d '\r')",
+        'if grep -Fq "$B" "$HOME/.ssh/authorized_keys" 2>/dev/null; then',
+        '    echo NOOKEY_EXIST',
+        'else',
+        '    if [ -s "$HOME/.ssh/authorized_keys" ] && [ -n "$(tail -c 1 "$HOME/.ssh/authorized_keys" | tr -d ''\n'')" ]; then',
+        '        printf ''\n'' >> "$HOME/.ssh/authorized_keys"',
+        '    fi',
+        '    printf "%s\n" "$K" >> "$HOME/.ssh/authorized_keys"',
+        '    echo NOOKEY_ADDED',
+        'fi'
+    )
+    $shScript = ($shLines -join "`n") + "`n"
+    return [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($shScript))
+}
+
+function Invoke-NookeyPush {
+    param(
+        [Parameter(Position = 0)]
+        [string]$Target
+    )
+
+    Write-Host ""
+    Write-Host "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" -ForegroundColor Cyan
+    Write-Host "  Nookey Windows 一键推公钥工具 — 自动识别 / 零复制粘贴" -ForegroundColor White
+    Write-Host "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" -ForegroundColor Cyan
+
+    if (-not (Get-Command ssh -ErrorAction SilentlyContinue) -or -not (Get-Command ssh-keygen -ErrorAction SilentlyContinue)) {
+        Write-NkErr "当前 Windows 未检测到内置 OpenSSH 客户端（ssh / ssh-keygen）。"
+        Write-NkInfo "请以管理员身份打开 PowerShell 安装：Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0"
+        return
+    }
+
+    # 1. 自动选择或生成本地公钥
+    $pubFile = Select-LocalPubKey
+    if (-not $pubFile) { return }
+
+    $pubLine = (Get-Content -Path $pubFile.FullName -Raw -Encoding UTF8).Trim() -replace "[\r\n]+", ""
+    if ($pubLine -notmatch '^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+') {
+        Write-NkErr "所选公钥文件格式异常：$($pubFile.FullName)"
+        return
+    }
+
+    $parts = $pubLine -split '\s+'
+    $keyBlob = $parts[1]
+    $privPath = $pubFile.FullName -replace '\.pub$', ''
+    $hasPriv = Test-Path $privPath
+
+    # 2. 获取小鸡地址
+    if ([string]::IsNullOrWhiteSpace($Target)) {
+        Write-Host ""
+        $Target = Read-Host "请输入小鸡地址（例: 1.2.3.4 或 root@1.2.3.4:2222，默认 root/22）"
+    }
+    if ([string]::IsNullOrWhiteSpace($Target)) {
+        Write-NkInfo "未输入地址，已退出。"
+        return
+    }
+
+    $parsed = Parse-SshTarget -InputTarget $Target
+    if ([string]::IsNullOrWhiteSpace($parsed.Host)) {
+        Write-NkErr "无法解析主机地址：$Target"
+        return
+    }
+
+    $sshDest = "{0}@{1}" -f $parsed.User, $parsed.Host
+    Write-Host ""
+    Write-NkInfo ("准备推送公钥 [{0}] 到 {1} (端口 {2})" -f $pubFile.Name, $sshDest, $parsed.Port)
+    Write-NkInfo "若小鸡尚未免密，请在下方输入一次当前登录密码（输入时屏幕不回显）："
+
+    # 3. 通过纯 Base64 指令推送，零引号转义问题且完全不占用密码输入 TTY
+    $b64Payload = Build-RemotePushPayload -PubLine $pubLine -KeyBlob $keyBlob
+    $pushOut = & ssh -p $parsed.Port $sshDest "printf %s $b64Payload | base64 -d | sh"
+    if ($LASTEXITCODE -ne 0) {
+        Write-NkErr "SSH 连接或写入公钥失败（退出码: $LASTEXITCODE）。请检查 IP、端口、用户名及密码。"
+        return
+    }
+
+    if ($pushOut -match "NOOKEY_EXIST") {
+        Write-NkOk "小鸡里已存在这把公钥，已自动校验并校准 .ssh 权限（700/600）！"
+    } else {
+        Write-NkOk "公钥已成功推送到小鸡 ~/.ssh/authorized_keys 并校准权限（700/600）！"
+    }
+
+    # 4. 自动验证免密密钥登录是否生效
+    Write-NkInfo "正在自动验证密钥免密登录..."
+    $verifyArgs = @("-p", "$($parsed.Port)", "-o", "BatchMode=yes", "-o", "PasswordAuthentication=no", "-o", "ConnectTimeout=8")
+    if ($hasPriv) {
+        $verifyArgs += @("-i", $privPath)
+    }
+    $verifyArgs += @($sshDest, "echo NOOKEY_KEY_OK")
+
+    $verifyOut = & ssh @verifyArgs 2>$null
+    if ($LASTEXITCODE -eq 0 -and ($verifyOut -match "NOOKEY_KEY_OK")) {
+        Write-NkOk "验证通过！以后直接执行以下命令即可免密登录小鸡："
+        if ($parsed.Port -eq 22) {
+            Write-Host ("  ssh {0}" -f $sshDest) -ForegroundColor Green
+        } else {
+            Write-Host ("  ssh -p {0} {1}" -f $parsed.Port, $sshDest) -ForegroundColor Green
+        }
+    } else {
+        Write-NkWarn "公钥已写入，但免密测试暂未通过（常见原因：小鸡当前关闭了密钥登录 PubkeyAuthentication，或私钥设置了口令）。"
+        Write-NkInfo "可在小鸡中运行 nookey，先选 [3] 开启密钥登录再测试。"
+    }
+
+    # 5. 一键联动进入小鸡的 nookey 可视化菜单
+    Write-Host ""
+    $openMenu = Read-Host "是否立即连上小鸡并打开 nookey 菜单（未安装会自动安装）？[Y/n]"
+    if ([string]::IsNullOrWhiteSpace($openMenu) -or $openMenu.Trim().ToUpper() -in @("Y", "YES")) {
+        $menuArgs = @("-t", "-p", "$($parsed.Port)")
+        if ($hasPriv) {
+            $menuArgs += @("-i", $privPath)
+        }
+        $nookeyBootstrap = "if command -v nookey >/dev/null 2>&1; then nookey; else wget -qO /tmp/nookey.sh https://raw.githubusercontent.com/YuanquYuefu/Nookey/main/nookey.sh && bash /tmp/nookey.sh; fi"
+        $menuArgs += @($sshDest, $nookeyBootstrap)
+        & ssh @menuArgs
+    }
+}
+
+# 允许直接 `irm ... | iex` 运行，也允许本地 `./win-push.ps1 1.2.3.4` 传参运行
+if ($args.Count -gt 0) {
+    Invoke-NookeyPush -Target $args[0]
+} else {
+    Invoke-NookeyPush
+}
