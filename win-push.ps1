@@ -1,4 +1,4 @@
-﻿# ==============================================================================
+# ==============================================================================
 # Nookey Windows 一键推送本地公钥工具 (win-push.ps1)
 # Repository: https://github.com/YuanquYuefu/Nookey
 # 用法（在 Windows PowerShell 中直接运行，无需手动找文件/复制粘贴）：
@@ -17,29 +17,64 @@ function Parse-SshTarget {
     $user = "root"
     $hostAddr = ""
     $port = 22
+    $portExplicit = $false
 
+    # 1. 允许直接粘贴完整 ssh 命令或 ssh:// 链接
+    $t = $t -replace '^(?i)ssh\s+', ''
+    $t = $t -replace '^(?i)ssh://', ''
+
+    # 2. 提取任意位置的 -p 10000 / -p10000 / -P 10000
+    if ($t -match '(?:^|\s)-[pP]\s*(\d+)(?=\s|$)') {
+        $port = [int]$Matches[1]
+        $portExplicit = $true
+        $t = ($t -replace '(?:^|\s)-[pP]\s*\d+(?=\s|$)', ' ').Trim()
+    }
+
+    # 3. 提取任意位置的 -l 用户名
+    if ($t -match '(?:^|\s)-l\s+([^\s]+)(?=\s|$)') {
+        $user = $Matches[1]
+        $t = ($t -replace '(?:^|\s)-l\s+[^\s]+(?=\s|$)', ' ').Trim()
+    }
+
+    # 4. 提取空格分隔的端口（如 `1.2.3.4 10000` 或 `root@1.2.3.4 10000`）
+    if (-not $portExplicit -and $t -match '^(\S+)\s+(\d+)$') {
+        $t = $Matches[1]
+        $port = [int]$Matches[2]
+        $portExplicit = $true
+    }
+
+    # 5. 提取 user@
     if ($t -match '^([^@\s]+)@(.+)$') {
         $user = $Matches[1]
         $t = $Matches[2]
     }
 
-    # 支持 [IPv6]:port、裸 IPv6、IPv4/域名:port、纯 IPv4/域名
+    # 6. 支持 [IPv6]:port、裸 IPv6、IPv4/域名:port、纯 IPv4/域名
     if ($t -match '^\[([^\]]+)\]:(\d+)$') {
         $hostAddr = $Matches[1]
-        $port = [int]$Matches[2]
+        if (-not $portExplicit) {
+            $port = [int]$Matches[2]
+            $portExplicit = $true
+        }
     } elseif ($t -match '^\[([^\]]+)\]$') {
         $hostAddr = $Matches[1]
     } elseif ($t -match '^([^:]+):(\d+)$') {
         $hostAddr = $Matches[1]
-        $port = [int]$Matches[2]
+        if (-not $portExplicit) {
+            $port = [int]$Matches[2]
+            $portExplicit = $true
+        }
     } else {
         $hostAddr = $t
     }
 
+    $hostAddr = $hostAddr.Trim()
+
     return [PSCustomObject]@{
-        User = $user
-        Host = $hostAddr
-        Port = $port
+        User         = $user
+        Host         = $hostAddr
+        Port         = $port
+        PortExplicit = $portExplicit
     }
 }
 
@@ -173,10 +208,11 @@ function Invoke-NookeyPush {
     $privPath = $pubFile.FullName -replace '\.pub$', ''
     $hasPriv = Test-Path $privPath
 
-    # 2. 获取小鸡地址
-    if ([string]::IsNullOrWhiteSpace($Target)) {
+    # 2. 获取小鸡地址（支持直接粘贴 ssh 命令 / -p 端口 / IP:端口 / 单独输入端口）
+    $wasInteractive = [string]::IsNullOrWhiteSpace($Target)
+    if ($wasInteractive) {
         Write-Host ""
-        $Target = Read-Host "请输入小鸡地址（例: 1.2.3.4 或 root@1.2.3.4:2222，默认 root/22）"
+        $Target = Read-Host "请输入小鸡地址（支持 1.2.3.4 / root@1.2.3.4:10000 / ssh root@1.2.3.4 -p 10000）"
     }
     if ([string]::IsNullOrWhiteSpace($Target)) {
         Write-NkInfo "未输入地址，已退出。"
@@ -184,8 +220,27 @@ function Invoke-NookeyPush {
     }
 
     $parsed = Parse-SshTarget -InputTarget $Target
-    if ([string]::IsNullOrWhiteSpace($parsed.Host)) {
+    if ([string]::IsNullOrWhiteSpace($parsed.Host) -or ($parsed.Host -match '\s')) {
         Write-NkErr "无法解析主机地址：$Target"
+        return
+    }
+
+    # 如果地址中未显式带端口，再友好询问一次端口（直接回车默认 22）
+    if ($wasInteractive -and -not $parsed.PortExplicit) {
+        $portInput = Read-Host "请输入 SSH 端口 [直接回车默认 22]"
+        if (-not [string]::IsNullOrWhiteSpace($portInput)) {
+            $customPort = 0
+            if ([int]::TryParse($portInput.Trim(), [ref]$customPort) -and $customPort -ge 1 -and $customPort -le 65535) {
+                $parsed.Port = $customPort
+            } else {
+                Write-NkErr "端口号无效：$portInput（请输入 1-65535 之间的数字）"
+                return
+            }
+        }
+    }
+
+    if ($parsed.Port -lt 1 -or $parsed.Port -gt 65535) {
+        Write-NkErr "端口号超出有效范围（1-65535）：$($parsed.Port)"
         return
     }
 
@@ -243,9 +298,9 @@ function Invoke-NookeyPush {
     }
 }
 
-# 允许直接 `irm ... | iex` 运行，也允许本地 `./win-push.ps1 1.2.3.4` 传参运行
+# 允许直接 `irm ... | iex` 运行，也允许本地 `./win-push.ps1 root@1.2.3.4 -p 10000` 传参运行
 if ($args.Count -gt 0) {
-    Invoke-NookeyPush -Target $args[0]
+    Invoke-NookeyPush -Target ($args -join ' ')
 } else {
     Invoke-NookeyPush
 }

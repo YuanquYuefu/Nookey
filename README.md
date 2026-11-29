@@ -40,14 +40,14 @@ irm https://raw.githubusercontent.com/YuanquYuefu/Nookey/main/win-push.ps1 | iex
 
 它会自动帮你完成全部流程：
 1. **自动扫描本地 `~\.ssh\*.pub` 公钥**（如 `id_ed25519.pub`）；如果本机一把密钥都没有，按回车直接帮你本地生成一对 `Ed25519` 密钥（私钥永远只留在你的 Windows 上）。
-2. **输入小鸡 IP**（默认用户 `root`、端口 `22`，也支持 `root@1.2.3.4:2222` 或 `[IPv6]:端口`）。
+2. **输入小鸡地址**：怎么顺手怎么输都行！支持纯 IP（如 `1.2.3.4`，会再询问端口回车默认 `22`）、`root@1.2.3.4:10000`、`root@1.2.3.4 -p 10000`、直接粘贴面板里的 `ssh root@1.2.3.4 -p 10000`、以及 `[IPv6]:端口`。
 3. **自动推送公钥到小鸡**（仅需输一次当前密码），自动去重并修好 `~/.ssh` (`700`) 与 `authorized_keys` (`600`) 权限。
 4. **自动实测免密登录是否成功**。
 5. **自动联动打开小鸡的 `nookey` 菜单**（未安装会自动 `wget` 安装），进去直接选 `2. 关闭密码登录` 即可！
 
-> **进阶省事**：如果你经常买新小鸡，可以在 Windows PowerShell 中把下面这行加到 `$PROFILE` 里，以后只需敲 `nookey-push 1.2.3.4`：
+> **进阶省事**：如果你经常买新小鸡，可以在 Windows PowerShell 中把下面这行加到 `$PROFILE` 里，以后只需敲 `nookey-push root@1.2.3.4 -p 10000`：
 > ```powershell
-> Add-Content -Path $PROFILE -Value 'function nookey-push($t) { & ([scriptblock]::Create((irm https://raw.githubusercontent.com/YuanquYuefu/Nookey/main/win-push.ps1))) $t }'
+> Add-Content -Path $PROFILE -Value 'function nookey-push { & ([scriptblock]::Create((irm https://raw.githubusercontent.com/YuanquYuefu/Nookey/main/win-push.ps1))) @args }'
 > ```
 
 *(也同样支持在小鸡内通过菜单 `[5]` 手动粘贴 `.pub` 公钥，或使用 `ssh -A` Agent 转发自动导入。)*
