@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # Nookey Windows 一键推送本地公钥工具 (win-push.ps1)
 # Repository: https://github.com/YuanquYuefu/Nookey
 # 用法（在 Windows PowerShell 中直接运行，无需手动找文件/复制粘贴）：
@@ -148,6 +148,17 @@ function Select-LocalPubKey {
     return $null
 }
 
+function Test-SshAcceptNewSupported {
+    $ErrorActionPreference = "Continue"
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        $null = & ssh -F none -G -o StrictHostKeyChecking=accept-new nookey-probe 2>&1
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
 function Build-RemotePushPayload {
     param(
         [string]$PubLine,
@@ -157,19 +168,22 @@ function Build-RemotePushPayload {
     $b64Key = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($PubLine))
     $b64Blob = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($KeyBlob))
 
+    # 通过退出码回传状态（41=新写入, 42=已存在），避免 PowerShell 捕获 stdout 导致 Windows OpenSSH 交互提示不回显
     $shLines = @(
+        'set -e',
         'umask 077',
         'mkdir -p "$HOME/.ssh" && touch "$HOME/.ssh/authorized_keys" && chmod 700 "$HOME/.ssh" && chmod 600 "$HOME/.ssh/authorized_keys"',
         "K=`$(printf '%s' '$b64Key' | base64 -d | tr -d '\r')",
         "B=`$(printf '%s' '$b64Blob' | base64 -d | tr -d '\r')",
+        '[ -n "$K" ] && [ -n "$B" ]',
         'if grep -Fq "$B" "$HOME/.ssh/authorized_keys" 2>/dev/null; then',
-        '    echo NOOKEY_EXIST',
+        '    exit 42',
         'else',
         '    if [ -s "$HOME/.ssh/authorized_keys" ] && [ -n "$(tail -c 1 "$HOME/.ssh/authorized_keys" | tr -d ''\n'')" ]; then',
         '        printf ''\n'' >> "$HOME/.ssh/authorized_keys"',
         '    fi',
         '    printf "%s\n" "$K" >> "$HOME/.ssh/authorized_keys"',
-        '    echo NOOKEY_ADDED',
+        '    exit 41',
         'fi'
     )
     $shScript = ($shLines -join "`n") + "`n"
@@ -182,6 +196,7 @@ function Test-SshKeyLogin {
         [int]$Port,
         [string]$PrivPath,
         [bool]$HasPriv,
+        [bool]$AcceptNewSupported = $false,
         [int]$TimeoutMs = 12000
     )
 
@@ -192,6 +207,10 @@ function Test-SshKeyLogin {
     $argList.Add("$Port")
     $argList.Add("-o")
     $argList.Add("BatchMode=yes")
+    if ($AcceptNewSupported) {
+        $argList.Add("-o")
+        $argList.Add("StrictHostKeyChecking=accept-new")
+    }
     $argList.Add("-o")
     $argList.Add("PreferredAuthentications=publickey")
     $argList.Add("-o")
@@ -269,6 +288,8 @@ function Invoke-NookeyPush {
         [string]$Target
     )
 
+    $PSNativeCommandUseErrorActionPreference = $false
+
     Write-Host ""
     Write-Host "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" -ForegroundColor Cyan
     Write-Host "  Nookey Windows 一键推公钥工具 — 自动识别 / 零复制粘贴" -ForegroundColor White
@@ -331,28 +352,35 @@ function Invoke-NookeyPush {
         return
     }
 
+    $acceptNewSupported = Test-SshAcceptNewSupported
     $sshDest = "{0}@{1}" -f $parsed.User, $parsed.Host
     Write-Host ""
     Write-NkInfo ("准备推送公钥 [{0}] 到 {1} (端口 {2})" -f $pubFile.Name, $sshDest, $parsed.Port)
     Write-NkInfo "若小鸡尚未免密，请在下方输入一次当前登录密码（输入时屏幕不回显）："
 
-    # 3. 通过纯 Base64 指令推送，零引号转义问题且完全不占用密码输入 TTY
+    # 3. 通过纯 Base64 指令推送，零引号转义问题；不重定向 stdout，保证 Windows OpenSSH 交互输入与回显完全正常
     $b64Payload = Build-RemotePushPayload -PubLine $pubLine -KeyBlob $keyBlob
-    $pushOut = & ssh -p $parsed.Port -o GSSAPIAuthentication=no $sshDest "printf %s $b64Payload | base64 -d | sh"
-    if ($LASTEXITCODE -ne 0) {
-        Write-NkErr "SSH 连接或写入公钥失败（退出码: $LASTEXITCODE）。请检查 IP、端口、用户名及密码。"
-        return
+    $pushArgs = @("-p", "$($parsed.Port)", "-o", "GSSAPIAuthentication=no")
+    if ($acceptNewSupported) {
+        # 首次连接新主机/新端口时自动信任并写入 known_hosts，免去卡在 yes/no 确认；若已知主机指纹变更仍会安全拦截
+        $pushArgs += @("-o", "StrictHostKeyChecking=accept-new")
     }
+    $pushArgs += @($sshDest, "printf %s $b64Payload | base64 -d | sh")
+    & ssh @pushArgs
+    $pushExit = $LASTEXITCODE
 
-    if ($pushOut -match "NOOKEY_EXIST") {
+    if ($pushExit -eq 42) {
         Write-NkOk "小鸡里已存在这把公钥，已自动校验并校准 .ssh 权限（700/600）！"
-    } else {
+    } elseif ($pushExit -eq 41) {
         Write-NkOk "公钥已成功推送到小鸡 ~/.ssh/authorized_keys 并校准权限（700/600）！"
+    } else {
+        Write-NkErr "SSH 连接或写入公钥失败（退出码: $pushExit）。请检查 IP、端口、用户名及密码。"
+        return
     }
 
     # 4. 自动验证免密密钥登录是否生效（关闭 GSSAPI + 仅试本密钥 + 12 秒硬超时，绝不卡死）
     Write-NkInfo "正在自动验证密钥免密登录（最长等待 12 秒）..."
-    $verifyRes = Test-SshKeyLogin -SshDest $sshDest -Port $parsed.Port -PrivPath $privPath -HasPriv $hasPriv -TimeoutMs 12000
+    $verifyRes = Test-SshKeyLogin -SshDest $sshDest -Port $parsed.Port -PrivPath $privPath -HasPriv $hasPriv -AcceptNewSupported $acceptNewSupported -TimeoutMs 12000
 
     if ($verifyRes.Success) {
         Write-NkOk "验证通过！以后直接执行以下命令即可免密登录小鸡："
@@ -378,6 +406,9 @@ function Invoke-NookeyPush {
     $openMenu = Read-Host "是否立即连上小鸡并打开 nookey 菜单（未安装会自动安装）？[Y/n]"
     if ([string]::IsNullOrWhiteSpace($openMenu) -or $openMenu.Trim().ToUpper() -in @("Y", "YES")) {
         $menuArgs = @("-t", "-p", "$($parsed.Port)", "-o", "GSSAPIAuthentication=no")
+        if ($acceptNewSupported) {
+            $menuArgs += @("-o", "StrictHostKeyChecking=accept-new")
+        }
         if ($hasPriv) {
             $menuArgs += @("-i", $privPath)
         }
